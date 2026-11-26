@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "aws_secretsmanager_caching"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "aws-config",
  "aws-sdk-secretsmanager",
@@ -732,6 +732,7 @@ dependencies = [
  "aws-smithy-runtime",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
+ "aws-types",
  "aws_secretsmanager_caching",
  "aws_workload_credentials_provider_common",
  "bytes",
