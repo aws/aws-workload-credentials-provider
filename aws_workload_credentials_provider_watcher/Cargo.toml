@@ -1,6 +1,6 @@
 [package]
 name = "aws_workload_credentials_provider_watcher"
-version = "3.2.0"
+version = "4.0.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "In-container watcher that runs a TLS reload command when the AWS Workload Credentials Provider renews a certificate."
@@ -13,11 +13,12 @@ path = "src/main.rs"
 # Only the common crate. Depending on `aws_certificatemanager_provider` would
 # ship the ACM SDK and the private-key handling stack into a customer's
 # internet-facing TLS container; everything the watcher needs is in `common`.
-aws_workload_credentials_provider_common = { version = "3.2.0", path = "../aws_workload_credentials_provider_common" }
+aws_workload_credentials_provider_common = { version = "4.0.0", path = "../aws_workload_credentials_provider_common" }
 # Windows reloads run through `powershell.exe -EncodedCommand`, as `common.ps1`
 # does. Not target-gated, so the encoder is unit-tested on Linux. Pinned to the
 # version already in Cargo.lock (integration-tests).
 base64 = "=0.22.1"
+chrono = "0.4"
 log = "0.4"
 # Not target-gated: the watcher needs a filesystem watch on both platforms
 # (inotify on Linux, ReadDirectoryChangesW on Windows).
@@ -34,6 +35,7 @@ tokio = { version = "1", features = [
     "process",
     "time",
     "sync",
+    "io-util",
 ] }
 
 [target.'cfg(unix)'.dependencies]
@@ -47,7 +49,10 @@ rustix = { version = "=1.1.4", features = ["fs"] }
 # `FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_ATTRIBUTE_REPARSE_POINT`, so a
 # request file is opened as itself rather than what a symlink names. Already
 # linked through `common`, with this feature.
-windows = { version = "0.62", features = ["Win32_Storage_FileSystem"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
 
 [dev-dependencies]
 tempfile = "3"
