@@ -87,8 +87,45 @@ jobs:
       # built in an AL2 container instead. The container is driven with
       # `docker run` rather than the job-level `container:` key because the
       # Node.js used by JavaScript actions needs a newer glibc than AL2 has.
-      # Anonymous ECR Public pulls are rate limited, so both build images are
-      # pulled with retries first.
+      #
+      # Both build images come from ECR Public, which limits the data anonymous
+      # pulls may transfer by source IP. GitHub-hosted runners share their IPs
+      # with other tenants, so the registry can refuse a job's first pull with
+      # "toomanyrequests: Data limit exceeded". A pull after a login is counted
+      # against the AWS account instead. The session policy limits these
+      # credentials to the two actions the login needs. If a login step fails,
+      # the pull below is anonymous.
+      - name: Configure AWS credentials for ECR Public
+        id: ecr-public-credentials
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@99214aa6889fcddfa57764031d71add364327e59 # v6.1.3
+        with:
+          role-to-assume: ${{ secrets.STAGING_ROLE_ARN }}
+          role-session-name: aws-wcp-staging-ecr-${{ github.run_id }}
+          aws-region: us-east-1
+          inline-session-policy: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ecr-public:GetAuthorizationToken","sts:GetServiceBearerToken"],"Resource":"*"}]}'
+
+      # stderr of the token call is dropped: an access-denied message names the
+      # account and the role, which this workflow keeps in a secret.
+      - name: Log in to ECR Public
+        if: runner.os == 'Linux'
+        env:
+          CREDENTIALS: ${{ steps.ecr-public-credentials.outcome }}
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: bash
+        run: |
+          if [[ "$CREDENTIALS" == success ]] \
+              && aws ecr-public get-login-password --region us-east-1 2>/dev/null \
+                | docker login --username AWS --password-stdin public.ecr.aws; then
+            echo "Logged in to ECR Public"
+          else
+            echo "::warning::ECR Public login failed; the build images are pulled anonymously"
+          fi
+
+      # The retries cover a short registry failure
       - name: Pull build images
         if: runner.os == 'Linux'
         run: |
