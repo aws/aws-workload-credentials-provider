@@ -28,7 +28,8 @@ use super::types::{
     LogLevel, LoggingConfig, LoggingConfigInput, PrefetchConfig, PrefetchConfigInput,
     SecretPrefetchConfig, SecretsManagerConfig, SecretsManagerConfigInput, TagFilter,
     TelemetryConfig, TelemetryConfigInput, ValidatedConfig, DEFAULT_DISCOVERY_PORTS,
-    DEFAULT_DISCOVERY_TIMEOUT_SECS, DEFAULT_WATCHER_CONFIG_DIR, DEFAULT_WATCHER_REQUESTS_DIR,
+    DEFAULT_DISCOVERY_STARTUP_JITTER_SECS, DEFAULT_DISCOVERY_TIMEOUT_SECS,
+    DEFAULT_WATCHER_CONFIG_DIR, DEFAULT_WATCHER_REQUESTS_DIR,
 };
 use super::watcher_config;
 use crate::filesystem::{FileSystem, RealFileSystem};
@@ -46,6 +47,8 @@ const MAX_DISCOVERY_SNI_PER_PORT: usize = 32;
 
 /// Minimum timeout for a discovery cycle.
 const MIN_DISCOVERY_TIMEOUT_SECS: u64 = 60;
+/// Longest startup jitter a config may set for certificate discovery.
+const MAX_DISCOVERY_STARTUP_JITTER_SECS: u64 = 300;
 
 /// Main configuration validator.
 ///
@@ -942,6 +945,21 @@ impl<F: FileSystem> ConfigValidator<F> {
             ));
         }
 
+        let startup_jitter_secs = input
+            .startup_jitter_secs_override
+            .unwrap_or(DEFAULT_DISCOVERY_STARTUP_JITTER_SECS);
+        if startup_jitter_secs > MAX_DISCOVERY_STARTUP_JITTER_SECS {
+            has_discovery_errors = true;
+            collector.add(ValidationError::new(
+                format!("{}.startup_jitter_secs_override", field_prefix),
+                ValidationErrorCode::ValueOutOfRange,
+                format!(
+                    "Startup jitter must be at most {} seconds, got {}",
+                    MAX_DISCOVERY_STARTUP_JITTER_SECS, startup_jitter_secs
+                ),
+            ));
+        }
+
         let discovery_targets = match &input.discovery_targets {
             Some(targets) => {
                 if targets.len() > MAX_DISCOVERY_PORTS {
@@ -1012,6 +1030,7 @@ impl<F: FileSystem> ConfigValidator<F> {
         Some(DiscoveryConfig {
             enabled,
             timeout_secs,
+            startup_jitter_secs,
             discovery_targets,
         })
     }
@@ -3547,6 +3566,55 @@ mod tests {
                 .iter()
                 .any(|e| e.code == ValidationErrorCode::ValueOutOfRange
                     && e.field.contains("timeout")));
+        }
+
+        /// The startup jitter defaults to 300 s and accepts an override from 0 to 300.
+        #[test]
+        fn test_discovery_startup_jitter_override() {
+            let validator = ConfigValidator::with_filesystem(mock_fs());
+            for (line, expected) in [
+                ("", 300),
+                ("startup_jitter_secs_override = 0", 0),
+                ("startup_jitter_secs_override = 300", 300),
+            ] {
+                let toml = format!(
+                    "[capabilities.acm]\nenabled = true\n\n[capabilities.acm.discovery]\nenabled = true\n{line}\n"
+                );
+                let result = validator.validate_toml_config_str(&toml);
+                assert!(result.is_ok(), "Errors: {}", result.unwrap_err());
+                assert_eq!(
+                    result
+                        .unwrap()
+                        .acm
+                        .unwrap()
+                        .discovery
+                        .unwrap()
+                        .startup_jitter_secs,
+                    expected,
+                    "{line}"
+                );
+            }
+        }
+
+        /// A startup jitter above the default is a range error on its field.
+        #[test]
+        fn test_discovery_startup_jitter_above_maximum() {
+            let validator = ConfigValidator::with_filesystem(mock_fs());
+            let toml = r#"
+                [capabilities.acm]
+                enabled = true
+
+                [capabilities.acm.discovery]
+                startup_jitter_secs_override = 301
+            "#;
+            let result = validator.validate_toml_config_str(toml);
+            assert!(result.is_err());
+            let errors = result.unwrap_err();
+            assert!(errors
+                .errors
+                .iter()
+                .any(|e| e.code == ValidationErrorCode::ValueOutOfRange
+                    && e.field == "capabilities.acm.discovery.startup_jitter_secs_override"));
         }
 
         /// More ports than allowed is a validation error.
