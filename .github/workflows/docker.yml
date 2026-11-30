@@ -55,6 +55,7 @@ jobs:
       # stderr of the token call is dropped: an access-denied message names the
       # account and the role, which this workflow keeps in a secret.
       - name: Log in to ECR Public
+        id: ecr-public-login
         env:
           CREDENTIALS: ${{ steps.ecr-public-credentials.outcome }}
         timeout-minutes: 5
@@ -65,21 +66,78 @@ jobs:
               && aws ecr-public get-login-password --region us-east-1 2>/dev/null \
                 | docker login --username AWS --password-stdin public.ecr.aws; then
             echo "Logged in to ECR Public"
+            echo "logged-in=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::ECR Public login failed; the base image is pulled anonymously"
           fi
 
+      # A run that cannot log in (a pull request from a fork or from Dependabot)
+      # loads the copy of the base image that a run on main saved in the cache.
+      # The key changes each week and with the image name, so the copy is
+      # replaced weekly. A FROM line that takes its image from a build argument
+      # is not handled.
+      - name: Find the base image
+        id: base-image
+        shell: bash
+        run: |
+          image=$(awk 'toupper($1) == "FROM" { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { if (tolower($i) != "scratch") { print $i; exit } break } }' Dockerfile)
+          if [[ -z "$image" || "$image" == *'$'* ]]; then
+            echo "::error::could not read the base image from the Dockerfile"
+            exit 1
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "key=base-image-$RUNNER_ARCH-$(printf '%s' "$image" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the cached base image
+        id: base-image-cache
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/base-image.tar
+          key: ${{ steps.base-image.outputs.key }}-${{ steps.base-image.outputs.week }}
+          restore-keys: ${{ steps.base-image.outputs.key }}-
+
       # The build uses the image once it is in the local store, so the retries
       # here also cover the build's own lookup of the base image.
       - name: Pull the base image
+        env:
+          IMAGE: ${{ steps.base-image.outputs.image }}
+          LOGGED_IN: ${{ steps.ecr-public-login.outputs.logged-in }}
+        timeout-minutes: 10
         shell: bash
         run: |
-          image=$(awk 'toupper($1) == "FROM" && $2 != "scratch" { print $2; exit }' Dockerfile)
+          tar="$RUNNER_TEMP/base-image.tar"
+          if [[ "$LOGGED_IN" != true && -f "$tar" ]] && docker load --quiet --input "$tar" \
+              && docker image inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "Loaded $IMAGE from the cache"
+            exit 0
+          fi
           for attempt in 1 2 3 4 5; do
-            docker pull --quiet "$image" && break
-            [[ $attempt -lt 5 ]] || { echo "::error::could not pull $image"; exit 1; }
+            docker pull --quiet "$IMAGE" && break
+            [[ $attempt -lt 5 ]] || { echo "::error::could not pull $IMAGE"; exit 1; }
             sleep $((attempt * 15))
           done
+
+      - name: Save the base image
+        id: base-image-save
+        if: github.ref == 'refs/heads/main' && steps.base-image-cache.outputs.cache-hit != 'true'
+        env:
+          IMAGE: ${{ steps.base-image.outputs.image }}
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: bash
+        run: docker save --output "$RUNNER_TEMP/base-image.tar" "$IMAGE"
+
+      - name: Cache the base image
+        if: steps.base-image-save.outcome == 'success'
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/base-image.tar
+          key: ${{ steps.base-image.outputs.key }}-${{ steps.base-image.outputs.week }}
 
       - name: Build the Docker image
         uses: docker/build-push-action@v7
