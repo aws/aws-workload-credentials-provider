@@ -1,9 +1,10 @@
 name: Report binary sizes
 
 # Sends the binary sizes of one released version to the size report table.
-# For a release whose own report step failed, and for versions released before
-# that step existed. Rows are appended: run it only for a version whose rows
-# are missing from the table.
+# For a release whose own report step failed, and for a version released
+# before that step existed. The version must have a watcher (3.2.0 and later).
+# Rows are appended: run it only for a version whose rows are missing from the
+# table.
 on:
   workflow_dispatch:
     inputs:
@@ -12,8 +13,8 @@ on:
         required: true
         type: string
       release_date:
-        description: Release date as YYYY-MM-DD (today in UTC when empty)
-        required: false
+        description: Date the version was released, as YYYY-MM-DD
+        required: true
         type: string
 
 permissions:
@@ -30,17 +31,24 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Validate inputs
+      # The script does nothing without the table, which would leave this run
+      # green with no rows written.
+      - name: Validate inputs and secrets
         env:
           VERSION: ${{ inputs.version }}
           RELEASE_DATE: ${{ inputs.release_date }}
+          SIZE_REPORT_TABLE_ARN: ${{ secrets.RELEASE_SIZE_REPORT_TABLE_ARN }}
         run: |
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Version '$VERSION' is not valid semver (expected x.y.z)"
             exit 1
           fi
-          if [[ -n "$RELEASE_DATE" && ! "$RELEASE_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
-            echo "::error::Release date '$RELEASE_DATE' is not in the form YYYY-MM-DD"
+          if [[ ! "$RELEASE_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ || "$(date -u -d "$RELEASE_DATE" +%F 2> /dev/null)" != "$RELEASE_DATE" ]]; then
+            echo "::error::Release date '$RELEASE_DATE' is not a date in the form YYYY-MM-DD"
+            exit 1
+          fi
+          if [[ -z "$SIZE_REPORT_TABLE_ARN" ]]; then
+            echo "::error::Required secret RELEASE_SIZE_REPORT_TABLE_ARN is empty or unset"
             exit 1
           fi
 

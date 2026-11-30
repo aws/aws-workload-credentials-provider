@@ -39,6 +39,10 @@ else
     targets+=("${target%/}")
   done
 fi
+if [[ ${#targets[@]} -eq 0 ]]; then
+  echo "::warning::No targets; no binary sizes are reported"
+  exit 1
+fi
 
 for target in "${targets[@]}"; do
   case "$target" in
