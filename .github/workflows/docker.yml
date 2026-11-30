@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: read
+  # Needed to log in to ECR Public
+  id-token: write
 
 jobs:
   build:
@@ -21,6 +23,9 @@ jobs:
         - arch: arm64
           runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      # Pull requests from forks and from Dependabot get no secrets.
+      HAS_ROLE: ${{ secrets.ROLE_ARN != '' }}
 
     steps:
       - name: Harden Runner
@@ -30,7 +35,52 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v6
-      
+
+      # ECR Public often refuses an anonymous pull from a GitHub-hosted runner,
+      # so the base image is pulled after a login. The session policy limits the
+      # credentials to the two actions the login needs. If a login step fails
+      # or is skipped, the pull below is anonymous.
+      - name: Configure AWS credentials for ECR Public
+        id: ecr-public-credentials
+        if: env.HAS_ROLE == 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          role-session-name: aws-wcp-docker-ci-${{ github.run_id }}
+          aws-region: us-east-1
+          inline-session-policy: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ecr-public:GetAuthorizationToken","sts:GetServiceBearerToken"],"Resource":"*"}]}'
+
+      # stderr of the token call is dropped: an access-denied message names the
+      # account and the role, which this workflow keeps in a secret.
+      - name: Log in to ECR Public
+        env:
+          CREDENTIALS: ${{ steps.ecr-public-credentials.outcome }}
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: bash
+        run: |
+          if [[ "$CREDENTIALS" == success ]] \
+              && aws ecr-public get-login-password --region us-east-1 2>/dev/null \
+                | docker login --username AWS --password-stdin public.ecr.aws; then
+            echo "Logged in to ECR Public"
+          else
+            echo "::warning::ECR Public login failed; the base image is pulled anonymously"
+          fi
+
+      # The build uses the image once it is in the local store, so the retries
+      # here also cover the build's own lookup of the base image.
+      - name: Pull the base image
+        shell: bash
+        run: |
+          image=$(awk 'toupper($1) == "FROM" && $2 != "scratch" { print $2; exit }' Dockerfile)
+          for attempt in 1 2 3 4 5; do
+            docker pull --quiet "$image" && break
+            [[ $attempt -lt 5 ]] || { echo "::error::could not pull $image"; exit 1; }
+            sleep $((attempt * 15))
+          done
+
       - name: Build the Docker image
         uses: docker/build-push-action@v7
         with:
@@ -38,7 +88,7 @@ jobs:
           platforms: ${{ matrix.os }}/${{ matrix.arch }}
           load: true
           tags: test-build:latest-${{ matrix.arch }}
-      
+
       - name: List images
         run: |
           docker image ls -a
