@@ -5,6 +5,9 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  # A daily run on main keeps the cached copy of the base image current.
+  schedule:
+    - cron: "23 5 * * *"
 
 permissions:
   contents: read
@@ -38,8 +41,9 @@ jobs:
 
       # ECR Public often refuses an anonymous pull from a GitHub-hosted runner,
       # so the base image is pulled after a login. The session policy limits the
-      # credentials to the two actions the login needs. If a login step fails
-      # or is skipped, the pull below is anonymous.
+      # credentials to the two actions the login needs. A run that cannot log in
+      # (a pull request from a fork or from Dependabot, or a failed login) loads
+      # the copy of the base image that a run on main saved in the cache.
       - name: Configure AWS credentials for ECR Public
         id: ecr-public-credentials
         if: env.HAS_ROLE == 'true'
@@ -68,40 +72,50 @@ jobs:
             echo "Logged in to ECR Public"
             echo "logged-in=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::ECR Public login failed; the base image is pulled anonymously"
+            echo "::warning::ECR Public login failed; the base image comes from the cache or an anonymous pull"
           fi
 
-      # A run that cannot log in (a pull request from a fork or from Dependabot)
-      # loads the copy of the base image that a run on main saved in the cache.
-      # The key changes each week and with the image name, so the copy is
-      # replaced weekly. A FROM line that takes its image from a build argument
-      # is not handled.
+      # The first FROM image that is neither scratch nor an earlier stage. A
+      # FROM line that takes its image from a build argument or continues on
+      # the next line is not handled.
       - name: Find the base image
         id: base-image
         shell: bash
         run: |
-          image=$(awk 'toupper($1) == "FROM" { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { if (tolower($i) != "scratch") { print $i; exit } break } }' Dockerfile)
-          if [[ -z "$image" || "$image" == *'$'* ]]; then
+          image=$(awk '
+            { sub(/\r$/, "") }
+            toupper($1) == "FROM" {
+              i = 2
+              while (i <= NF && $i ~ /^--/) i++
+              name = tolower($i)
+              if (name != "" && name != "scratch" && !(name in stages)) { print $i; exit }
+              if (toupper($(i + 1)) == "AS") stages[tolower($(i + 2))] = 1
+            }' Dockerfile)
+          if [[ -z "$image" || "$image" == *'$'* || "$image" == *'\'* ]]; then
             echo "::error::could not read the base image from the Dockerfile"
             exit 1
           fi
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "key=base-image-$RUNNER_ARCH-$(printf '%s' "$image" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-          echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
 
+      # Saved copies have the image digest at the end of their key, so the
+      # key here never matches and restore-keys finds the newest copy.
       - name: Restore the cached base image
-        id: base-image-cache
+        if: steps.ecr-public-login.outputs.logged-in != 'true'
         timeout-minutes: 5
         continue-on-error: true
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/base-image.tar
-          key: ${{ steps.base-image.outputs.key }}-${{ steps.base-image.outputs.week }}
+          key: ${{ steps.base-image.outputs.key }}-newest
           restore-keys: ${{ steps.base-image.outputs.key }}-
 
-      # The build uses the image once it is in the local store, so the retries
-      # here also cover the build's own lookup of the base image.
-      - name: Pull the base image
+      # The build then finds the image in the local store. With the containerd
+      # image store it asks the registry for the tag first, and uses the local
+      # image when the registry has the same one or refuses the lookup. After
+      # a load the pull is tried once, for an image newer than the copy.
+      - name: Load or pull the base image
+        id: base-image-pull
         env:
           IMAGE: ${{ steps.base-image.outputs.image }}
           LOGGED_IN: ${{ steps.ecr-public-login.outputs.logged-in }}
@@ -109,20 +123,45 @@ jobs:
         shell: bash
         run: |
           tar="$RUNNER_TEMP/base-image.tar"
+          attempts=5
+          loaded=false
           if [[ "$LOGGED_IN" != true && -f "$tar" ]] && docker load --quiet --input "$tar" \
               && docker image inspect "$IMAGE" > /dev/null 2>&1; then
             echo "Loaded $IMAGE from the cache"
-            exit 0
+            attempts=1
+            loaded=true
           fi
-          for attempt in 1 2 3 4 5; do
-            docker pull --quiet "$IMAGE" && break
-            [[ $attempt -lt 5 ]] || { echo "::error::could not pull $IMAGE"; exit 1; }
-            sleep $((attempt * 15))
+          for ((attempt = 1; attempt <= attempts; attempt++)); do
+            if timeout 180 docker pull --quiet "$IMAGE"; then
+              digest=$(docker image inspect --format '{{join .RepoDigests " "}}' "$IMAGE" | awk '{ sub(/.*sha256:/, "", $1); print substr($1, 1, 16) }')
+              echo "digest=$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            [[ $attempt -lt $attempts ]] && sleep $((attempt * 15))
           done
+          if [[ $loaded == true ]]; then
+            echo "::warning::could not pull $IMAGE; the cached copy is loaded"
+          else
+            echo "::error::could not pull $IMAGE"
+            exit 1
+          fi
+
+      # A run on main that pulled the image saves it, unless the cache has a
+      # copy of that digest.
+      - name: Look for the pulled image in the cache
+        id: base-image-cached
+        if: github.ref == 'refs/heads/main' && steps.base-image-pull.outputs.digest != ''
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/base-image.tar
+          key: ${{ steps.base-image.outputs.key }}-${{ steps.base-image-pull.outputs.digest }}
+          lookup-only: true
 
       - name: Save the base image
         id: base-image-save
-        if: github.ref == 'refs/heads/main' && steps.base-image-cache.outputs.cache-hit != 'true'
+        if: steps.base-image-cached.outcome == 'success' && steps.base-image-cached.outputs.cache-hit != 'true'
         env:
           IMAGE: ${{ steps.base-image.outputs.image }}
         timeout-minutes: 5
@@ -137,7 +176,7 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: ${{ runner.temp }}/base-image.tar
-          key: ${{ steps.base-image.outputs.key }}-${{ steps.base-image.outputs.week }}
+          key: ${{ steps.base-image.outputs.key }}-${{ steps.base-image-pull.outputs.digest }}
 
       - name: Build the Docker image
         uses: docker/build-push-action@v7
