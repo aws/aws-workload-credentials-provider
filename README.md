@@ -1331,7 +1331,7 @@ For full configuration details, see [Configure the Workload Credentials Provider
 
 Certificate discovery reports the TLS certificates that your workloads present on the local ports you configure, including certificates that ACM doesn't issue or manage\. Telemetry sends the discovery results, and the result of each ACM certificate export and refresh, to AWS\.
 
-With the AWS Certificate Manager enterprise premium plan, these results populate your certificate inventory in ACM\. You can then see the certificates discovered across your workloads in one place, whichever certificate authority issued them\.
+With [ACM plans](https://docs.aws.amazon.com/acm/latest/userguide/acm-plans.html), these results populate your certificate inventory in ACM\. You can then see the certificates discovered across your workloads in one place, whichever certificate authority issued them\.
 
 Both features are off by default\. Discovery works whether or not you configure any certificates for export, but the Certificate Management capability must be enabled\.
 
