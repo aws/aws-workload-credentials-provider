@@ -4,13 +4,18 @@
 # Sizes are read from the public download host, so the Windows rows are the
 # signed binaries. The rows go to the table in one PutRows request.
 #
-# Run from the directory that holds artifacts/aws-wcp-<target>/, with:
+# Environment:
 #   VERSION                the released version, x.y.z
 #   ARTIFACTS_URL          base URL of the download host
 #   SIZE_REPORT_TABLE_ARN  ARN of the table; nothing is done when it is empty
+#   TARGETS                (optional) space-separated target triples; without
+#                          it the targets are the artifacts/aws-wcp-<target>/
+#                          folders of the current directory
+#   RELEASE_DATE           (optional) YYYY-MM-DD; today in UTC without it
 #
 # Exits 0 when the table accepted every row or no table is set, and non-zero
-# otherwise.
+# otherwise. Rows are appended, so a second run for a version writes its rows
+# a second time.
 set -euo pipefail
 
 if [[ -z "${SIZE_REPORT_TABLE_ARN:-}" ]]; then
@@ -22,12 +27,20 @@ fi
 sudo aws update || echo "::warning::The AWS CLI could not be updated"
 
 rows="binary-sizes.ndjson"
-release_date=$(date -u +%F)
+release_date="${RELEASE_DATE:-$(date -u +%F)}"
 : > "$rows"
 
-for dir in artifacts/aws-wcp-*/; do
-  target="${dir#artifacts/aws-wcp-}"
-  target="${target%/}"
+if [[ -n "${TARGETS:-}" ]]; then
+  read -r -a targets <<< "$TARGETS"
+else
+  targets=()
+  for dir in artifacts/aws-wcp-*/; do
+    target="${dir#artifacts/aws-wcp-}"
+    targets+=("${target%/}")
+  done
+fi
+
+for target in "${targets[@]}"; do
   case "$target" in
     *windows*) os=windows; ext=.exe ;;
     *linux*) os=linux; ext="" ;;
@@ -73,7 +86,7 @@ if ! accepted=$(AWS_MAX_ATTEMPTS=1 aws s3tables put-rows \
     --payload-format JSON \
     --payload "fileb://$rows" \
     --query acceptedRows --output text); then
-  echo "::warning::aws s3tables put-rows failed; no binary sizes are reported"
+  echo "::warning::aws s3tables put-rows failed; the rows may or may not be written, so check the table before sending them again"
   exit 1
 fi
 if [[ "$accepted" != "$expected" ]]; then
