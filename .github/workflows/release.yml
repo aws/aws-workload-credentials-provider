@@ -135,11 +135,17 @@ jobs:
               --if-none-match "*"
           done
 
-      # Records the size of each binary this release vends as one row per
-      # binary in an S3 Tables table. Sizes are read from the public download
-      # host, so the Windows rows are the signed binaries. The binaries are
-      # already uploaded when this runs, so continue-on-error keeps a failed
-      # report from failing the release.
+      # The last two steps record the size of each binary this release vends
+      # in an S3 Tables table. The binaries are already uploaded when they run,
+      # so continue-on-error keeps a failure here from failing the release.
+      - name: Check out the size report script
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: source
+          persist-credentials: false
+
       - name: Report binary sizes
         timeout-minutes: 10
         continue-on-error: true
@@ -147,72 +153,4 @@ jobs:
           ARTIFACTS_URL: https://artifacts.awcp.global.on.aws
           SIZE_REPORT_TABLE_ARN: ${{ secrets.RELEASE_SIZE_REPORT_TABLE_ARN }}
           VERSION: ${{ inputs.version }}
-          # PutRows does not deduplicate, so a retried request could write the rows twice.
-          AWS_MAX_ATTEMPTS: 1
-        run: |
-          if [[ -z "$SIZE_REPORT_TABLE_ARN" ]]; then
-            echo "::notice::RELEASE_SIZE_REPORT_TABLE_ARN is not set; no binary sizes are reported"
-            exit 0
-          fi
-
-          # The AWS CLI on the runner image can predate the put-rows command.
-          sudo aws update || echo "::warning::The AWS CLI could not be updated"
-
-          rows=binary-sizes.ndjson
-          release_date=$(date -u +%F)
-          : > "$rows"
-
-          for dir in artifacts/aws-wcp-*/; do
-            target="${dir#artifacts/aws-wcp-}"
-            target="${target%/}"
-            case "$target" in
-              *windows*) os=windows; ext=.exe ;;
-              *linux*) os=linux; ext="" ;;
-              *)
-                echo "::warning::Unknown target $target; no binary sizes are reported"
-                exit 1
-                ;;
-            esac
-            case "${target%%-*}" in
-              aarch64) arch=arm64 ;;
-              *) arch="${target%%-*}" ;;
-            esac
-
-            for binary in "aws-workload-credentials-provider $VERSION/$target" "wcp-watcher watcher/$VERSION/$target"; do
-              name="${binary% *}"
-              url="$ARTIFACTS_URL/${binary#* }/$name$ext"
-
-              # A signed Windows binary reaches the download host a few seconds
-              # after its upload, and the host caches a miss for 10 seconds.
-              # Only a 200 response counts: an error page has a length too.
-              size=""
-              for _ in {1..20}; do
-                size=$(curl -fsI --max-time 10 "$url" | tr -d '\r' | awk 'NR == 1 && $2 != 200 { exit 1 } tolower($1) == "content-length:" { print $2 }') || size=""
-                [[ "$size" =~ ^[0-9]+$ ]] && break
-                sleep 15
-              done
-              if [[ ! "$size" =~ ^[0-9]+$ ]]; then
-                echo "::warning::$url did not become available; no binary sizes are reported"
-                exit 1
-              fi
-
-              printf '{"client_name": "%s", "client_version": "%s", "os": "%s", "arch": "%s", "binary_size_bytes": %s, "release_date": "%s"}\n' \
-                "$name" "$VERSION" "$os" "$arch" "$size" "$release_date" >> "$rows"
-            done
-          done
-
-          cat "$rows"
-          expected=$(grep -c '' "$rows")
-          if ! accepted=$(aws s3tables put-rows \
-              --region "$(cut -d: -f4 <<< "$SIZE_REPORT_TABLE_ARN")" \
-              --table-arn "$SIZE_REPORT_TABLE_ARN" \
-              --payload-format JSON \
-              --payload "fileb://$rows" \
-              --query acceptedRows --output text); then
-            echo "::warning::aws s3tables put-rows failed; no binary sizes are reported"
-            exit 1
-          fi
-          if [[ "$accepted" != "$expected" ]]; then
-            echo "::warning::The table accepted $accepted of $expected rows"
-            exit 1
-          fi
+        run: bash source/.github/scripts/report-binary-sizes.sh
