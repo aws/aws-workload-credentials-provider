@@ -221,6 +221,8 @@ pub struct AcmConfig {
 
 /// Default time budget for one discovery cycle.
 pub const DEFAULT_DISCOVERY_TIMEOUT_SECS: u64 = 300;
+/// Default upper bound of the random delay before the first discovery cycle.
+pub const DEFAULT_DISCOVERY_STARTUP_JITTER_SECS: u64 = 300;
 /// Default TLS ports probed when no targets are configured.
 pub const DEFAULT_DISCOVERY_PORTS: &[u16] = &[443, 8443, 4443];
 
@@ -233,6 +235,8 @@ pub struct DiscoveryConfig {
     pub enabled: bool,
     /// Max time for one discovery cycle in seconds.
     pub timeout_secs: u64,
+    /// Upper bound of the random delay before the first cycle, in seconds.
+    pub startup_jitter_secs: u64,
     /// Port → SNI hostnames. Each port is probed once without SNI,
     /// then once per hostname.
     pub discovery_targets: HashMap<u16, Vec<String>>,
@@ -243,6 +247,7 @@ impl Default for DiscoveryConfig {
         Self {
             enabled: false,
             timeout_secs: DEFAULT_DISCOVERY_TIMEOUT_SECS,
+            startup_jitter_secs: DEFAULT_DISCOVERY_STARTUP_JITTER_SECS,
             discovery_targets: DEFAULT_DISCOVERY_PORTS
                 .iter()
                 .map(|&port| (port, Vec::new()))
@@ -651,6 +656,7 @@ pub struct AcmConfigInput {
 pub struct DiscoveryConfigInput {
     pub enabled: Option<bool>,
     pub timeout_secs_override: Option<u64>,
+    pub startup_jitter_secs_override: Option<u64>,
     pub discovery_targets: Option<HashMap<u16, Vec<String>>>,
 }
 
@@ -726,6 +732,10 @@ mod tests {
 
         assert!(!config.enabled);
         assert_eq!(config.timeout_secs, DEFAULT_DISCOVERY_TIMEOUT_SECS);
+        assert_eq!(
+            config.startup_jitter_secs,
+            DEFAULT_DISCOVERY_STARTUP_JITTER_SECS
+        );
         assert_eq!(
             config.discovery_targets,
             HashMap::from([(443, Vec::new()), (4443, Vec::new()), (8443, Vec::new())])
