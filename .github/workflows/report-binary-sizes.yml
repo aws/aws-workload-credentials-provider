@@ -2,9 +2,9 @@ name: Report binary sizes
 
 # Sends the binary sizes of one released version to the size report table.
 # For a release whose own report step failed, and for a version released
-# before that step existed. The version must have a watcher (3.2.0 and later).
-# Rows are appended: run it only for a version whose rows are missing from the
-# table.
+# before that step existed. A version with no watcher is reported with the
+# provider only. Rows are appended: run it only for a version whose rows are
+# missing from the table.
 on:
   workflow_dispatch:
     inputs:
