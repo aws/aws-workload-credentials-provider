@@ -58,6 +58,7 @@ jobs:
         # on Linux, and the provider's MSVC target with a static C runtime on
         # Windows. Either way the watcher needs nothing from the TLS container
         # image it is copied into.
+        # report-binary-sizes.yml repeats the three targets.
         include:
           - runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
