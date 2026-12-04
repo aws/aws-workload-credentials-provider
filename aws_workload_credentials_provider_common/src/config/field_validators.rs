@@ -157,7 +157,7 @@ impl<F: FileSystem> FilePathValidator<F> {
     ///
     /// Note: Does not check if the file itself exists (it will be created).
     pub fn validate(&self, field_name: &str, path: &Path) -> Result<(), ValidationError> {
-        let parent = Self::validate_format(field_name, path)?;
+        let parent = validate_file_path_format(field_name, path)?;
 
         if !self.filesystem.exists(&parent) {
             return Err(ValidationError::with_guidance(
@@ -199,46 +199,49 @@ impl<F: FileSystem> FilePathValidator<F> {
 
         Ok(())
     }
+}
 
-    /// The checks that don't touch the filesystem: the path is valid UTF-8
-    /// without control characters, absolute, and names a file. Returns its
-    /// parent directory.
-    pub fn validate_format(field_name: &str, path: &Path) -> Result<PathBuf, ValidationError> {
-        let Some(path_str) = path.to_str() else {
-            return Err(ValidationError::with_guidance(
-                field_name.to_string(),
-                ValidationErrorCode::UnsafePath,
-                INVALID_FILE_PATH_ERR_MSG.to_string(),
-                format!("Path must be valid UTF-8, got: {:?}", path),
-            ));
-        };
-        if path_str.chars().any(char::is_control) {
-            return Err(ValidationError::with_guidance(
-                field_name.to_string(),
-                ValidationErrorCode::UnsafePath,
-                INVALID_FILE_PATH_ERR_MSG.to_string(),
-                format!("Path must not contain control characters, got: {:?}", path),
-            ));
-        }
+/// The certificate path checks that don't touch the filesystem: the path is
+/// valid UTF-8 without control characters, absolute, and names a file.
+/// Returns its parent directory.
+pub fn validate_file_path_format(
+    field_name: &str,
+    path: &Path,
+) -> Result<PathBuf, ValidationError> {
+    let Some(path_str) = path.to_str() else {
+        return Err(ValidationError::with_guidance(
+            field_name.to_string(),
+            ValidationErrorCode::UnsafePath,
+            INVALID_FILE_PATH_ERR_MSG.to_string(),
+            format!("Path must be valid UTF-8, got: {:?}", path),
+        ));
+    };
+    if path_str.chars().any(char::is_control) {
+        return Err(ValidationError::with_guidance(
+            field_name.to_string(),
+            ValidationErrorCode::UnsafePath,
+            INVALID_FILE_PATH_ERR_MSG.to_string(),
+            format!("Path must not contain control characters, got: {:?}", path),
+        ));
+    }
 
-        if !path.is_absolute() {
-            return Err(ValidationError::with_guidance(
-                field_name.to_string(),
-                ValidationErrorCode::RelativePath,
-                INVALID_FILE_PATH_ERR_MSG.to_string(),
-                format!("Path must be absolute, got: '{}'", path.display()),
-            ));
-        }
+    if !path.is_absolute() {
+        return Err(ValidationError::with_guidance(
+            field_name.to_string(),
+            ValidationErrorCode::RelativePath,
+            INVALID_FILE_PATH_ERR_MSG.to_string(),
+            format!("Path must be absolute, got: '{}'", path.display()),
+        ));
+    }
 
-        match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => Ok(p.to_path_buf()),
-            _ => Err(ValidationError::with_guidance(
-                field_name.to_string(),
-                ValidationErrorCode::ParentDirectoryNotFound,
-                INVALID_FILE_PATH_ERR_MSG.to_string(),
-                format!("Path must include a filename, got: '{}'", path.display()),
-            )),
-        }
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Ok(p.to_path_buf()),
+        _ => Err(ValidationError::with_guidance(
+            field_name.to_string(),
+            ValidationErrorCode::ParentDirectoryNotFound,
+            INVALID_FILE_PATH_ERR_MSG.to_string(),
+            format!("Path must include a filename, got: '{}'", path.display()),
+        )),
     }
 }
 
@@ -941,17 +944,13 @@ mod tests {
         #[cfg(windows)]
         let (path, parent) = ("c:\\nonexistent\\cert.pem", "c:\\nonexistent");
 
-        let result = FilePathValidator::<MockFileSystem>::validate_format("test", Path::new(path));
+        let result = validate_file_path_format("test", Path::new(path));
         assert_eq!(result.unwrap(), Path::new(parent));
     }
 
     #[test]
     fn test_validate_format_rejects_a_relative_path() {
-        let err = FilePathValidator::<MockFileSystem>::validate_format(
-            "test",
-            Path::new("certs/cert.pem"),
-        )
-        .unwrap_err();
+        let err = validate_file_path_format("test", Path::new("certs/cert.pem")).unwrap_err();
         assert_eq!(err.code, ValidationErrorCode::RelativePath);
     }
 
@@ -962,8 +961,7 @@ mod tests {
         #[cfg(windows)]
         let root = "c:\\";
 
-        let err = FilePathValidator::<MockFileSystem>::validate_format("test", Path::new(root))
-            .unwrap_err();
+        let err = validate_file_path_format("test", Path::new(root)).unwrap_err();
         assert_eq!(err.code, ValidationErrorCode::ParentDirectoryNotFound);
         assert!(err.guidance.unwrap().contains("include a filename"));
     }

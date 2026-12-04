@@ -18,9 +18,9 @@ use super::error_messages::{
     MISSING_REFRESH_COMMAND_FOR_WATCHER_ERR_MSG,
 };
 use super::field_validators::{
-    validate_permission_config, validate_refresh_command, validate_watcher_directories,
-    validate_watcher_id, ArnValidator, CertificateBlockPaths, CrossFieldValidator,
-    FilePathValidator, RangeValidator,
+    validate_file_path_format, validate_permission_config, validate_refresh_command,
+    validate_watcher_directories, validate_watcher_id, ArnValidator, CertificateBlockPaths,
+    CrossFieldValidator, FilePathValidator, RangeValidator,
 };
 use super::types::{
     AcmConfig, AcmConfigInput, CapabilitiesConfig, CertificateConfig, CertificateConfigInput,
@@ -72,9 +72,10 @@ impl<F: FileSystem> ConfigValidator<F> {
         }
     }
 
-    /// Skips checking that each ACM certificate's directory exists, for a
-    /// process that doesn't write certificates. On Windows the Secrets Manager
-    /// service usually can't read those directories.
+    /// Skips the filesystem checks on each ACM certificate's directory (that it
+    /// exists and canonicalizes to itself), for a process that doesn't write
+    /// certificates. On Windows the Secrets Manager service usually can't open
+    /// those directories.
     pub fn without_certificate_dir_checks(mut self) -> Self {
         self.check_certificate_dirs = false;
         self
@@ -1092,7 +1093,7 @@ impl<F: FileSystem> ConfigValidator<F> {
             let result = if self.check_certificate_dirs {
                 path_validator.validate(&field, path)
             } else {
-                FilePathValidator::<F>::validate_format(&field, path).map(|_| ())
+                validate_file_path_format(&field, path).map(|_| ())
             };
             if let Err(e) = result {
                 collector.add(e);
@@ -2357,8 +2358,8 @@ mod tests {
         }
 
         #[test]
-        fn test_unreadable_certificate_dirs_pass_without_dir_checks() {
-            // No directories, as the Secrets Manager service sees them on Windows.
+        fn test_missing_certificate_dirs_pass_without_dir_checks() {
+            // No directories: the parent directories don't exist.
             let fs = Arc::new(MockFileSystem::new());
             let (cert, key, chain) = test_paths("");
             let toml = one_certificate_toml(&cert, &key, &chain);
@@ -2370,6 +2371,37 @@ mod tests {
                 .errors
                 .iter()
                 .any(|e| e.code == ValidationErrorCode::ParentDirectoryNotFound));
+
+            let config = ConfigValidator::with_filesystem(fs)
+                .without_certificate_dir_checks()
+                .validate_toml_config_str(&toml)
+                .unwrap();
+            assert_eq!(config.acm.unwrap().certificates.len(), 1);
+        }
+
+        #[test]
+        fn test_access_denied_certificate_dirs_pass_without_dir_checks() {
+            // The directories exist but can't be opened, as the Secrets Manager
+            // service sees them on Windows.
+            let (cert_dir, key_dir) = test_dirs();
+            let fs = Arc::new(
+                MockFileSystem::new()
+                    .with_dir(cert_dir)
+                    .with_canonicalize_error(cert_dir, std::io::ErrorKind::PermissionDenied)
+                    .with_dir(key_dir)
+                    .with_canonicalize_error(key_dir, std::io::ErrorKind::PermissionDenied),
+            );
+            let (cert, key, chain) = test_paths("");
+            let toml = one_certificate_toml(&cert, &key, &chain);
+
+            let errors = ConfigValidator::with_filesystem(fs.clone())
+                .validate_toml_config_str(&toml)
+                .unwrap_err();
+            assert_eq!(errors.errors.len(), 3, "{errors:?}");
+            for e in &errors.errors {
+                assert_eq!(e.code, ValidationErrorCode::UnsafePath);
+                assert!(e.guidance.as_deref().unwrap().contains("Unable to verify"));
+            }
 
             let config = ConfigValidator::with_filesystem(fs)
                 .without_certificate_dir_checks()
