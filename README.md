@@ -1571,6 +1571,7 @@ timeout_secs_override = 300
 
 + **enabled** – Whether certificate discovery is active: `true` or `false`\. The default is `false`\.
 + **timeout\_secs\_override** – (Optional) The maximum time in seconds for one discovery cycle, at least 60\. The default is 300\.
++ **startup\_jitter\_secs\_override** – (Optional) The longest random delay in seconds before the first discovery cycle, from 0 to 300\. The default is 300\. With 0 the first cycle runs with no added delay\. A lower value also narrows the spread that keeps hosts that start together from sending their requests at the same time\.
 + **discovery\_targets** – (Optional) A map from port to SNI hostnames\. Each port is probed once without SNI, then once per hostname\. Up to 32 ports and 32 hostnames per port\. If omitted or empty, ports 443, 8443, and 4443 are probed without SNI\.
 
 The provider detects the compute it runs on and selects the discovery mode from it:

@@ -120,9 +120,9 @@ const ECS_TASK_ARN: &str =
 /// The port the TLS container listens on, inside the task.
 const TLS_PORT: u16 = 8443;
 
-/// Deadline for discovery's first completed cycle: a random startup delay of
-/// up to 5 min, the probes, and the submission. Not the per-scan timeout the
-/// config sets.
+/// Deadline for discovery's first completed cycle: the probes and the
+/// submission. The test config turns the startup delay off. Not the per-scan
+/// timeout the config sets.
 const FIRST_DISCOVERY_CYCLE_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 
 /// Returns `None` and prints why when Docker can't run the tests, or panics
