@@ -1399,7 +1399,5 @@ async fn test_discovery_plus_automation_concurrent() {
 #[ignore = "needs a real ECS task: the provider assumes role_arn on top of the default chain, so a mock metadata endpoint can't produce a real export"]
 fn test_ecs_task_role_credential() {}
 
-/// Placeholder: export with IRSA as the base credential.
-#[test]
-#[ignore = "needs a real EKS pod: the provider assumes role_arn on top of the default chain, so a mock IRSA token can't produce a real export"]
-fn test_eks_irsa_credential() {}
+// IRSA's credential path (web identity) is covered by
+// `certificate_export_with_web_identity_credentials` in certificate_provider.rs.
