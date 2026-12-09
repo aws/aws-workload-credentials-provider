@@ -42,12 +42,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@v2.19.4
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Hosted runners ship rustup, so no third-party toolchain action is needed;
       # the public repository's action allowlist would refuse one.
@@ -89,12 +89,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@v2.19.4
+        uses: step-security/harden-runner@v2.24.0
         with:
           egress-policy: audit
 
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # Hosted runners ship rustup, so no third-party toolchain action is needed;
       # the public repository's action allowlist would refuse one.
