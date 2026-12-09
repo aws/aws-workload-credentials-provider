@@ -35,7 +35,7 @@ pkcs8 = { version = "0.10", features = ["encryption", "pem", "sha1-insecure"] }
 pkcs5 = "0.7"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "=1.1.4", features = ["fs"] }
+rustix = { version = "=1.1.6", features = ["fs"] }
 
 
 [target.'cfg(windows)'.dependencies]
@@ -52,7 +52,7 @@ serde_json = "1"
 tempfile = "3"
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "=1.1.4", features = ["process"] }
+rustix = { version = "=1.1.6", features = ["process"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = [
