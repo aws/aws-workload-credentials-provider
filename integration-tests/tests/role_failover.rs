@@ -433,6 +433,44 @@ async fn test_role_failover_all_down_serves_cached_value() {
     );
 }
 
+/// A role request for a secret that isn't in the failover region, as when it
+/// wasn't replicated: the role's credentials fail over, the secret isn't found
+/// there, and the primary's connection error is returned.
+#[tokio::test]
+async fn test_role_failover_not_in_failover_region() {
+    let helper = RoleChainingHelper::new().await;
+    let role_arn = helper.get_role_arn(ROLE_CHAINING_ROLE_NAME).await;
+    let secrets = TestSecrets::setup_basic().await;
+    let secret_name = secrets.secret_name(&SecretType::Basic);
+    let failover_region = other_region().await;
+    let (provider, logs) = ProviderProcess::start_with_failover_config(
+        2927,
+        // Room for the primary's retries, so its connection error isn't cut into a 504
+        &format!(
+            "default_failover_region = \"{failover_region}\"\n\
+             operation_timeout_ms = 10000"
+        ),
+        &[("AWS_REGION", FAKE_REGION)],
+    )
+    .await;
+
+    let query = ProviderQueryBuilder::default()
+        .secret_id(&secret_name)
+        .role_arn(&role_arn)
+        .build()
+        .unwrap();
+    let response = provider.make_request_raw(&query).await;
+    assert_eq!(response.status(), 502);
+
+    logs.assert_failed_over("AssumeRole").await;
+    logs.assert_failed_over("GetCallerIdentity").await;
+    let line = logs.assert_failover_errored("GetSecretValue").await;
+    assert!(
+        line.contains("ResourceNotFoundException"),
+        "Expected the secret not to be found in the failover region: {line}"
+    );
+}
+
 /// The primary region is down and the failover region comes only from
 /// `secret_to_region_map`: role credentials fail over only with
 /// `default_failover_region`, so the request fails at STS.
