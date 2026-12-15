@@ -1399,5 +1399,7 @@ async fn test_discovery_plus_automation_concurrent() {
 #[ignore = "needs a real ECS task: the provider assumes role_arn on top of the default chain, so a mock metadata endpoint can't produce a real export"]
 fn test_ecs_task_role_credential() {}
 
-// IRSA's credential path (web identity) is covered by
+// IRSA's credential path (web identity) is covered on the host by
 // `certificate_export_with_web_identity_credentials` in certificate_provider.rs.
+// Not covered: reading a mounted token in a container as UID 65532, and token
+// rotation (the credentials last about an hour, so the test never re-reads it).

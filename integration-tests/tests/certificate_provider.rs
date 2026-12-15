@@ -1148,8 +1148,18 @@ fn web_identity_from_env() -> Option<(String, String)> {
         return None;
     };
     // curl is on every GitHub-hosted runner; the test crate's reqwest has no TLS.
+    // Retries and timeouts, so a slow token endpoint can't stall the serial suite.
     let output = std::process::Command::new("curl")
-        .args(["-sSf", "-H"])
+        .args([
+            "-sSf",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+        ])
+        .arg("-H")
         .arg(format!("Authorization: bearer {bearer}"))
         .arg(format!("{url}&audience=sts.amazonaws.com"))
         .output()
@@ -1164,7 +1174,57 @@ fn web_identity_from_env() -> Option<(String, String)> {
     let token = body["value"]
         .as_str()
         .expect("the OIDC token response has a value");
+    // Mask the token in the job log, as `actions/core` does. libtest doesn't capture this write.
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "::add-mask::{token}");
     Some((role_arn, token.to_string()))
+}
+
+/// Writes `token` to an owner-only token file and starts the provider with web
+/// identity as its only credential source.
+async fn start_with_web_identity(
+    config_path: &Path,
+    test_dir: &Path,
+    role_arn: &str,
+    token: &str,
+) -> AcmProviderProcess {
+    // No trailing newline: the SDK sends the file's contents as the token.
+    let token_path = test_dir.join("web-identity-token");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(
+        &mut options
+            .open(&token_path)
+            .expect("could not create the token file"),
+        token.as_bytes(),
+    )
+    .expect("could not write the token file");
+    let token_file = token_path.to_str().expect("UTF-8 temp path");
+
+    // Ties the AssumeRoleWithWebIdentity call in CloudTrail to the CI run.
+    let session_name = format!(
+        "wcp-web-identity-{}",
+        std::env::var("GITHUB_RUN_ID").unwrap_or_default()
+    );
+    let missing = test_dir.join("missing");
+    let missing = missing.to_str().expect("UTF-8 temp path");
+    AcmProviderProcess::start_with_env_overrides(
+        config_path,
+        test_dir,
+        &[
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", token_file),
+            ("AWS_ROLE_ARN", role_arn),
+            ("AWS_ROLE_SESSION_NAME", session_name.as_str()),
+            // No profile or instance metadata to fall back to.
+            ("AWS_CONFIG_FILE", missing),
+            ("AWS_SHARED_CREDENTIALS_FILE", missing),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+        ],
+        OTHER_CREDENTIAL_VARS,
+    )
+    .await
 }
 
 /// The export with web identity as the provider's only credential source, the
@@ -1187,29 +1247,15 @@ async fn certificate_export_with_web_identity_credentials() {
     let config_path = test_dir.join("config.toml");
     std::fs::write(&config_path, config_toml).expect("could not write config");
 
-    // No trailing newline: the SDK sends the file's contents as the token.
-    let token_path = test_dir.join("web-identity-token");
-    std::fs::write(&token_path, token).expect("could not write the token file");
-    let token_file = token_path.to_str().expect("UTF-8 temp path");
+    let _provider = start_with_web_identity(&config_path, &test_dir, &role_arn, &token).await;
 
-    let missing = test_dir.join("missing");
-    let missing = missing.to_str().expect("UTF-8 temp path");
-    let _provider = AcmProviderProcess::start_with_env_overrides(
-        &config_path,
-        &test_dir,
-        &[
-            ("AWS_WEB_IDENTITY_TOKEN_FILE", token_file),
-            ("AWS_ROLE_ARN", role_arn.as_str()),
-            ("AWS_ROLE_SESSION_NAME", "wcp-web-identity-integration-test"),
-            // No profile or instance metadata to fall back to.
-            ("AWS_CONFIG_FILE", missing),
-            ("AWS_SHARED_CREDENTIALS_FILE", missing),
-            ("AWS_EC2_METADATA_DISABLED", "true"),
-        ],
-        OTHER_CREDENTIAL_VARS,
+    // Dumps the provider log if the role rejects the token.
+    wait_for_log_line(
+        &test_dir.join(ACM_LOG_FILE),
+        "Certificate refresh successful for",
+        PROVIDER_STARTUP_TIMEOUT,
     )
     .await;
-
     wait_for_files(
         &[
             &paths.certificate,
@@ -1230,5 +1276,45 @@ async fn certificate_export_with_web_identity_credentials() {
     assert!(
         is_pem_private_key(&key_pem),
         "private key file is not PEM-encoded"
+    );
+    let chain_pem = std::fs::read_to_string(&paths.chain).expect("could not read chain");
+    assert!(
+        is_pem_certificate(&chain_pem),
+        "chain file is not PEM-encoded"
+    );
+}
+
+/// With an invalid token the export fails, so no other credential source is
+/// reached. A source ahead of web identity in the default chain would export.
+#[tokio::test]
+async fn certificate_export_fails_with_invalid_web_identity_token() {
+    let Some((role_arn, _token)) = web_identity_from_env() else {
+        return;
+    };
+    let cert = TestCertificate::from_env();
+
+    let (_tmp_dir, test_dir) = create_canon_tempdir();
+    let paths = AcmTestPaths::under(&test_dir);
+
+    let config_toml = create_test_config(&test_dir, AcmTestConfigOptions::for_cert(&cert));
+    let config_path = test_dir.join("config.toml");
+    std::fs::write(&config_path, config_toml).expect("could not write config");
+
+    let mut provider =
+        start_with_web_identity(&config_path, &test_dir, &role_arn, "not-a-token").await;
+
+    wait_for_log_line(
+        &test_dir.join(ACM_LOG_FILE),
+        "Error refreshing certificate",
+        PROVIDER_STARTUP_TIMEOUT,
+    )
+    .await;
+    assert!(
+        !paths.certificate.exists(),
+        "certificate file should not exist when the web identity token is invalid"
+    );
+    assert!(
+        provider.is_running(),
+        "provider should still be running after the failed export"
     );
 }
