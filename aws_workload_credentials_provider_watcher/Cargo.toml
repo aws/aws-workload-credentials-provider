@@ -43,7 +43,7 @@ tokio = { version = "1", features = [
 # created, so its mode is exactly the one asked for whatever the umask, and
 # the non-blocking `O_NOFOLLOW` open of a request file. Already linked through
 # `common`; pinned to the same version.
-rustix = { version = "=1.1.4", features = ["fs"] }
+rustix = { version = "=1.1.6", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 # `FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_ATTRIBUTE_REPARSE_POINT`, so a
@@ -76,4 +76,4 @@ windows = { version = "0.62", features = ["Win32_System_Console"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Raw syscalls for tests/support/namespace.rs: unshare(2) and mount(2) in a
 # `pre_exec` hook. Pinned to the version already in Cargo.lock.
-libc = "=0.2.189"
+libc = "=0.2.191"
