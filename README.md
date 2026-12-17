@@ -1801,7 +1801,7 @@ The role chaining and Region failover integration tests require two IAM roles in
 
 Both roles must have a trust policy that allows the identity running the tests to call `sts:AssumeRole`. The account ID is discovered automatically via `sts:GetCallerIdentity`.
 
-The Region failover tests need no second Region set up. They start the provider with its primary Region set to `us-fake-1`, a Region that doesn't exist, so every primary call fails, and the test runner's own Region serves as the failover Region.
+Most Region failover tests need no second Region set up. They start the provider with its primary Region set to `us-fake-1`, a Region that doesn't exist, so every primary call fails, and the test runner's own Region serves as the failover Region. The three `not_in_failover_region` tests also call a second Region (us-east-1 if the test runner's Region is us-west-2, otherwise us-west-2), so the test runner's identity and `asm-role-chaining-role` need `secretsmanager:GetSecretValue` and `secretsmanager:DescribeSecret` there too. Without them, those tests fail with `AccessDeniedException`.
 
 ### Running Tests
 

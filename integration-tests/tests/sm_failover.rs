@@ -452,6 +452,39 @@ default_failover_region = "{failover_region}"
     assert_eq!(runs.lines().count(), 1, "credential_process runs: {runs:?}");
 }
 
+/// The secret isn't in the failover region, as when it wasn't replicated: the
+/// failover is attempted, the secret isn't found there, and the primary's
+/// connection error is returned.
+#[tokio::test]
+async fn test_sm_failover_not_in_failover_region() {
+    let secrets = TestSecrets::setup_basic().await;
+    let secret_name = secrets.secret_name(&SecretType::Basic);
+    let failover_region = other_region().await;
+    let (provider, logs) = ProviderProcess::start_with_failover_config(
+        2926,
+        // Room for the primary's retries, so its connection error isn't cut into a 504
+        &format!(
+            "default_failover_region = \"{failover_region}\"\n\
+             operation_timeout_ms = 10000"
+        ),
+        &[("AWS_REGION", FAKE_REGION)],
+    )
+    .await;
+
+    let query = ProviderQueryBuilder::default()
+        .secret_id(&secret_name)
+        .build()
+        .unwrap();
+    let response = provider.make_request_raw(&query).await;
+    assert_eq!(response.status(), 502);
+
+    let line = logs.assert_failover_errored("GetSecretValue").await;
+    assert!(
+        line.contains("ResourceNotFoundException"),
+        "Expected the secret not to be found in the failover region: {line}"
+    );
+}
+
 /// `refreshNow=true` while both regions are down: the cache is skipped, so the
 /// primary's connection error is returned even though a value is cached.
 #[tokio::test]
@@ -553,4 +586,52 @@ async fn test_sm_failover_prefetch_primary_region_down() {
 
     assert_eq!(json["Name"], secret_name);
     logs.assert_failed_over("GetSecretValue").await;
+}
+
+/// The cached value expires while the primary is down and the failover region
+/// doesn't have the secret: the freshness check isn't found there, and the
+/// cached value is served.
+#[tokio::test]
+async fn test_sm_failover_not_in_failover_region_serves_cached_value() {
+    let secrets = TestSecrets::setup_basic().await;
+    let secret_name = secrets.secret_name(&SecretType::Basic);
+    let real_region = real_region().await;
+    let failover_region = other_region().await;
+    let ttl_seconds = 2;
+    let (provider, logs) = ProviderProcess::start_with_failover_config(
+        2924,
+        &format!(
+            "default_failover_region = \"{failover_region}\"\n\
+             [capabilities.secrets_manager.cache]\n\
+             ttl_seconds = {ttl_seconds}"
+        ),
+        &[("AWS_REGION", FAKE_REGION)],
+    )
+    .await;
+
+    // Fill the cache through the `failoverRegion` query parameter, the region that has the secret
+    let fill_query = ProviderQueryBuilder::default()
+        .secret_id(&secret_name)
+        .failover_region(&real_region)
+        .build()
+        .unwrap();
+    let response1 = provider.make_request(&fill_query).await;
+    let json1: serde_json::Value = serde_json::from_str(&response1).unwrap();
+
+    // Wait for the cache entry to expire
+    tokio::time::sleep(std::time::Duration::from_secs(ttl_seconds)).await;
+
+    let query = ProviderQueryBuilder::default()
+        .secret_id(&secret_name)
+        .build()
+        .unwrap();
+    let response2 = provider.make_request(&query).await;
+    let json2: serde_json::Value = serde_json::from_str(&response2).unwrap();
+
+    assert_eq!(json2["VersionId"], json1["VersionId"]);
+    let line = logs.assert_failover_errored("DescribeSecret").await;
+    assert!(
+        line.contains("ResourceNotFoundException"),
+        "Expected the secret not to be found in the failover region: {line}"
+    );
 }
