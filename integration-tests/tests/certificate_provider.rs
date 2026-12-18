@@ -1127,11 +1127,10 @@ const OTHER_CREDENTIAL_VARS: &[&str] = &[
     "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
 ];
 
-/// Returns the role and a fresh GitHub Actions OIDC token for STS, or `None`
-/// after printing why the test is skipped. The token is requested here, not by
-/// the workflow, because it's valid for only 5 minutes. A job with
-/// `id-token: write` gives every step the request URL and bearer token.
-fn web_identity_from_env() -> Option<(String, String)> {
+/// Returns the role, the OIDC request URL and its bearer token, or `None` after
+/// printing why the test is skipped. A job with `id-token: write` gives every
+/// step the request URL and bearer token.
+fn web_identity_from_env() -> Option<(String, String, String)> {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let (Some(role_arn), Some(url), Some(bearer)) = (
         var(WEB_IDENTITY_ROLE_ARN_VAR),
@@ -1147,13 +1146,21 @@ fn web_identity_from_env() -> Option<(String, String)> {
         eprintln!("SKIPPED: {reason}");
         return None;
     };
+    Some((role_arn, url, bearer))
+}
+
+/// Requests a fresh GitHub Actions OIDC token for STS. It's requested here, not
+/// by the workflow, because it's valid for only 5 minutes.
+fn request_web_identity_token(url: &str, bearer: &str) -> String {
     // curl is on every GitHub-hosted runner; the test crate's reqwest has no TLS.
-    // Retries and timeouts, so a slow token endpoint can't stall the serial suite.
+    // Retries every failure, refused connections included, and times out, so a
+    // slow token endpoint can't stall the serial suite.
     let output = std::process::Command::new("curl")
         .args([
             "-sSf",
             "--retry",
             "3",
+            "--retry-all-errors",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -1174,10 +1181,12 @@ fn web_identity_from_env() -> Option<(String, String)> {
     let token = body["value"]
         .as_str()
         .expect("the OIDC token response has a value");
-    // Mask the token in the job log, as `actions/core` does. libtest doesn't capture this write.
+    // Mask the token in the job log, as `actions/core` does. The runner reads
+    // commands only at the start of a line, and libtest has already written
+    // `test <name> ... ` on this one, so the command starts a new line.
     use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "::add-mask::{token}");
-    Some((role_arn, token.to_string()))
+    let _ = writeln!(std::io::stdout(), "\n::add-mask::{token}");
+    token.to_string()
 }
 
 /// Writes `token` to an owner-only token file and starts the provider with web
@@ -1232,9 +1241,10 @@ async fn start_with_web_identity(
 /// `AssumeRoleWithWebIdentity`, and the provider assumes `role_arn` on top.
 #[tokio::test]
 async fn certificate_export_with_web_identity_credentials() {
-    let Some((role_arn, token)) = web_identity_from_env() else {
+    let Some((role_arn, url, bearer)) = web_identity_from_env() else {
         return;
     };
+    let token = request_web_identity_token(&url, &bearer);
     let cert = TestCertificate::from_env();
 
     let (_tmp_dir, test_dir) = create_canon_tempdir();
@@ -1288,7 +1298,8 @@ async fn certificate_export_with_web_identity_credentials() {
 /// reached. A source ahead of web identity in the default chain would export.
 #[tokio::test]
 async fn certificate_export_fails_with_invalid_web_identity_token() {
-    let Some((role_arn, _token)) = web_identity_from_env() else {
+    // No token request: this test sends an invalid token.
+    let Some((role_arn, _, _)) = web_identity_from_env() else {
         return;
     };
     let cert = TestCertificate::from_env();
@@ -1303,12 +1314,28 @@ async fn certificate_export_fails_with_invalid_web_identity_token() {
     let mut provider =
         start_with_web_identity(&config_path, &test_dir, &role_arn, "not-a-token").await;
 
+    let log_path = test_dir.join(ACM_LOG_FILE);
     wait_for_log_line(
-        &test_dir.join(ACM_LOG_FILE),
+        &log_path,
         "Error refreshing certificate",
         PROVIDER_STARTUP_TIMEOUT,
     )
     .await;
+
+    // Every credential failure logs this line, so check STS rejected the token,
+    // not a throttle, an outage or credentials from another source.
+    let log_contents = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let error_line = log_contents
+        .lines()
+        .find(|line| line.contains("Error refreshing certificate"))
+        .expect("log should contain an error line for the invalid token");
+    // STS rejects a token it can't validate as InvalidIdentityToken, or as
+    // ExpiredToken ("expired or is not valid").
+    assert!(
+        error_line.contains("InvalidIdentityToken") || error_line.contains("ExpiredToken"),
+        "expected STS to reject the token in AssumeRoleWithWebIdentity, got: {}",
+        error_line
+    );
     assert!(
         !paths.certificate.exists(),
         "certificate file should not exist when the web identity token is invalid"
