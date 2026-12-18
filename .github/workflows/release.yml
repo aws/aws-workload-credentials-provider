@@ -62,6 +62,16 @@ jobs:
           pattern: aws-wcp-*
           path: artifacts
 
+      # The script of the last step. It is checked out before the AWS
+      # credentials are configured, so the checkout does not run with them.
+      - name: Check out the size report script
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: source
+          persist-credentials: false
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@99214aa6889fcddfa57764031d71add364327e59 # v6.1.3
         with:
@@ -134,3 +144,16 @@ jobs:
               --body "$watcher" \
               --if-none-match "*"
           done
+
+      # Records the size of each binary this release vends in an S3 Tables
+      # table. The binaries are already uploaded when it runs, so
+      # continue-on-error keeps a failure here from failing the release. A
+      # failed report can be sent again with the "Report binary sizes" workflow.
+      - name: Report binary sizes
+        timeout-minutes: 10
+        continue-on-error: true
+        env:
+          ARTIFACTS_URL: https://artifacts.awcp.global.on.aws
+          SIZE_REPORT_TABLE_ARN: ${{ secrets.RELEASE_SIZE_REPORT_TABLE_ARN }}
+          VERSION: ${{ inputs.version }}
+        run: bash source/.github/scripts/report-binary-sizes.sh
