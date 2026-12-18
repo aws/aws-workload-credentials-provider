@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_smithy_types::DateTime;
+#[cfg(test)]
+use aws_workload_credentials_provider_common::config::types::DEFAULT_DISCOVERY_STARTUP_JITTER_SECS;
 use aws_workload_credentials_provider_common::telemetry::{
     AgentIdentity, Capability, PayloadEnvelope, PayloadType,
 };
@@ -25,13 +27,15 @@ use crate::discovery::telemetry::TelemetrySubmitter;
 const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-/// Upper bound of the random delay before the first cycle.
-pub(crate) const MAX_STARTUP_JITTER: Duration = Duration::from_secs(5 * 60);
+/// Default upper bound of the random delay before the first cycle.
+#[cfg(test)]
+const MAX_STARTUP_JITTER: Duration = Duration::from_secs(DEFAULT_DISCOVERY_STARTUP_JITTER_SECS);
 /// Upper bound of the random delay added to each later cycle's 24h interval.
 const MAX_CYCLE_JITTER: Duration = Duration::from_secs(5 * 60);
 
 /// Runs the discovery loop. Runs the first discovery cycle up to
-/// `MAX_STARTUP_JITTER` after startup and each later one 24h plus up to
+/// `config.startup_jitter_secs` (300 by default) after startup and each later
+/// one 24h plus up to
 /// `MAX_CYCLE_JITTER` after the previous, so hosts that start together do not
 /// send their requests together.
 ///
@@ -82,7 +86,7 @@ pub async fn run_discovery_loop<F, Fut>(
         config.timeout_secs
     );
 
-    let startup_delay = random_duration(MAX_STARTUP_JITTER);
+    let startup_delay = random_duration(Duration::from_secs(config.startup_jitter_secs));
     tokio::select! {
         _ = cancel_token.cancelled() => {
             info!("Discovery cancelled during startup delay");
@@ -313,6 +317,7 @@ mod tests {
         DiscoveryConfig {
             enabled: true,
             timeout_secs: 5,
+            startup_jitter_secs: DEFAULT_DISCOVERY_STARTUP_JITTER_SECS,
             discovery_targets: HashMap::from([(443, vec![])]),
         }
     }
@@ -1121,6 +1126,50 @@ mod tests {
         // by MAX_STARTUP_JITTER + DISCOVERY_INTERVAL + MAX_CYCLE_JITTER.
         advance_time(MAX_STARTUP_JITTER + MAX_CYCLE_JITTER + Duration::from_secs(2)).await;
         assert_eq!(probes.load(Ordering::Relaxed), 2, "second cycle");
+
+        cancel.cancel();
+        task.await.expect("discovery loop task");
+    }
+
+    /// Validates that the first cycle runs within the configured startup
+    /// jitter: at once for 0, and within 10 s for 10.
+    #[tokio::test]
+    async fn startup_jitter_override_bounds_the_first_cycle() {
+        tokio::time::pause();
+        for jitter_secs in [0, 10] {
+            first_cycle_runs_within(jitter_secs).await;
+        }
+    }
+
+    /// Runs the loop with `jitter_secs` and checks that the first cycle has run
+    /// 1 ms after that many seconds of virtual time.
+    async fn first_cycle_runs_within(jitter_secs: u64) {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probes_for_loop = probes.clone();
+        let send = send_observations(vec![successful_observation(443)]);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_discovery_loop(
+            DiscoveryConfig {
+                startup_jitter_secs: jitter_secs,
+                ..test_config()
+            },
+            Arc::new(MockSubmitter::log_only()),
+            test_identity(),
+            cancel.clone(),
+            None,
+            move |config, sender| {
+                probes_for_loop.fetch_add(1, Ordering::Relaxed);
+                send(config, sender)
+            },
+        ));
+
+        advance_time(Duration::ZERO).await;
+        advance_time(Duration::from_secs(jitter_secs) + Duration::from_millis(1)).await;
+        assert_eq!(
+            probes.load(Ordering::Relaxed),
+            1,
+            "first cycle with jitter {jitter_secs}"
+        );
 
         cancel.cancel();
         task.await.expect("discovery loop task");

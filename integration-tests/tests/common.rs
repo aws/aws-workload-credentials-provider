@@ -1067,6 +1067,7 @@ impl TelemetryTestConfig {
         #[derive(Serialize)]
         struct Discovery {
             enabled: bool,
+            startup_jitter_secs_override: u64,
             discovery_targets: BTreeMap<String, Vec<String>>,
         }
 
@@ -1091,6 +1092,7 @@ impl TelemetryTestConfig {
         });
         let discovery = (!self.discovery_ports.is_empty()).then(|| Discovery {
             enabled: true,
+            startup_jitter_secs_override: 0,
             discovery_targets: self
                 .discovery_ports
                 .iter()

@@ -49,7 +49,8 @@ use tokio_rustls::TlsAcceptor;
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Discovery waits a random 0-5 min after it starts, then scans.
+/// Time for the first discovery cycle. The tests turn the startup delay off,
+/// so this covers the probes and the submission.
 const DISCOVERY_SCAN_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 
 /// How long to wait for a line that follows one already seen.
@@ -255,7 +256,7 @@ fn targets(entries: &[(u16, &[&str])]) -> String {
     toml
 }
 
-/// Writes a config with discovery on, the telemetry dry run on, and
+/// Writes a config with discovery on and no startup delay, the telemetry dry run on, and
 /// `extra_discovery` (such as `timeout_secs_override = 75`) in the
 /// discovery section.
 fn write_discovery_config(config_path: &Path, extra_discovery: &str, targets_toml: &str) {
@@ -272,6 +273,7 @@ enabled = true
 
 [capabilities.acm.discovery]
 enabled = true
+startup_jitter_secs_override = 0
 {extra_discovery}
 
 {targets_toml}
