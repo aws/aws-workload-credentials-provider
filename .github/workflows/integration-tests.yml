@@ -85,6 +85,10 @@ jobs:
         WCP_WATCHER_E2E_REQUIRE_MOUNTS: "1"
         # Fail, rather than skip, the container tests when Docker is unavailable.
         WCP_CONTAINER_TESTS_REQUIRED: "1"
+        # The role the web identity test exchanges this job's OIDC token for.
+        WCP_TEST_WEB_IDENTITY_ROLE_ARN: ${{ secrets.ROLE_ARN }}
+        # Fail, rather than skip, the web identity test when it has no token or role.
+        WCP_WEB_IDENTITY_TESTS_REQUIRED: "1"
       run: |
         cd integration-tests
         cargo test -- --test-threads=1

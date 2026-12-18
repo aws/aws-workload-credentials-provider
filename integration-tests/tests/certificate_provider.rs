@@ -1108,3 +1108,240 @@ async fn test_crash_recovery_during_write() {
 #[tokio::test]
 #[ignore = "requires long-running wait for periodic refresh interval"]
 async fn test_periodic_refresh_updates() {}
+
+/// The role the web identity token is exchanged for (in CI, the role the workflow assumes).
+const WEB_IDENTITY_ROLE_ARN_VAR: &str = "WCP_TEST_WEB_IDENTITY_ROLE_ARN";
+
+/// Set to `1` to turn a missing token or role into a failure.
+const WEB_IDENTITY_REQUIRED_VAR: &str = "WCP_WEB_IDENTITY_TESTS_REQUIRED";
+
+/// Credential variables removed from the provider, so web identity is its only source.
+const OTHER_CREDENTIAL_VARS: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+];
+
+/// Returns the role, the OIDC request URL and its bearer token, or `None` after
+/// printing why the test is skipped. A job with `id-token: write` gives every
+/// step the request URL and bearer token.
+fn web_identity_from_env() -> Option<(String, String, String)> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let (Some(role_arn), Some(url), Some(bearer)) = (
+        var(WEB_IDENTITY_ROLE_ARN_VAR),
+        var("ACTIONS_ID_TOKEN_REQUEST_URL"),
+        var("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+    ) else {
+        let reason = format!(
+            "needs {WEB_IDENTITY_ROLE_ARN_VAR} and a GitHub Actions job with `id-token: write`"
+        );
+        if std::env::var(WEB_IDENTITY_REQUIRED_VAR).as_deref() == Ok("1") {
+            panic!("{reason}, and {WEB_IDENTITY_REQUIRED_VAR}=1");
+        }
+        eprintln!("SKIPPED: {reason}");
+        return None;
+    };
+    Some((role_arn, url, bearer))
+}
+
+/// Requests a fresh GitHub Actions OIDC token for STS. It's requested here, not
+/// by the workflow, because it's valid for only 5 minutes.
+fn request_web_identity_token(url: &str, bearer: &str) -> String {
+    // curl is on every GitHub-hosted runner; the test crate's reqwest has no TLS.
+    // Retries every failure, refused connections included, and times out, so a
+    // slow token endpoint can't stall the serial suite.
+    let output = std::process::Command::new("curl")
+        .args([
+            "-sSf",
+            "--retry",
+            "3",
+            "--retry-all-errors",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+        ])
+        .arg("-H")
+        .arg(format!("Authorization: bearer {bearer}"))
+        .arg(format!("{url}&audience=sts.amazonaws.com"))
+        .output()
+        .expect("run curl");
+    assert!(
+        output.status.success(),
+        "the OIDC token request failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the OIDC token response is JSON");
+    let token = body["value"]
+        .as_str()
+        .expect("the OIDC token response has a value");
+    // Mask the token in the job log, as `actions/core` does. The runner reads
+    // commands only at the start of a line, and libtest has already written
+    // `test <name> ... ` on this one, so the command starts a new line.
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "\n::add-mask::{token}");
+    token.to_string()
+}
+
+/// Writes `token` to an owner-only token file and starts the provider with web
+/// identity as its only credential source.
+async fn start_with_web_identity(
+    config_path: &Path,
+    test_dir: &Path,
+    role_arn: &str,
+    token: &str,
+) -> AcmProviderProcess {
+    // No trailing newline: the SDK sends the file's contents as the token.
+    let token_path = test_dir.join("web-identity-token");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(
+        &mut options
+            .open(&token_path)
+            .expect("could not create the token file"),
+        token.as_bytes(),
+    )
+    .expect("could not write the token file");
+    let token_file = token_path.to_str().expect("UTF-8 temp path");
+
+    // Ties the AssumeRoleWithWebIdentity call in CloudTrail to the CI run.
+    let session_name = format!(
+        "wcp-web-identity-{}",
+        std::env::var("GITHUB_RUN_ID").unwrap_or_default()
+    );
+    let missing = test_dir.join("missing");
+    let missing = missing.to_str().expect("UTF-8 temp path");
+    AcmProviderProcess::start_with_env_overrides(
+        config_path,
+        test_dir,
+        &[
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", token_file),
+            ("AWS_ROLE_ARN", role_arn),
+            ("AWS_ROLE_SESSION_NAME", session_name.as_str()),
+            // No profile or instance metadata to fall back to.
+            ("AWS_CONFIG_FILE", missing),
+            ("AWS_SHARED_CREDENTIALS_FILE", missing),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+        ],
+        OTHER_CREDENTIAL_VARS,
+    )
+    .await
+}
+
+/// The export with web identity as the provider's only credential source, the
+/// path EKS IRSA uses: the SDK exchanges the token file for the role with
+/// `AssumeRoleWithWebIdentity`, and the provider assumes `role_arn` on top.
+#[tokio::test]
+async fn certificate_export_with_web_identity_credentials() {
+    let Some((role_arn, url, bearer)) = web_identity_from_env() else {
+        return;
+    };
+    let token = request_web_identity_token(&url, &bearer);
+    let cert = TestCertificate::from_env();
+
+    let (_tmp_dir, test_dir) = create_canon_tempdir();
+    let paths = AcmTestPaths::under(&test_dir);
+
+    #[cfg(windows)]
+    let _scheduled_task = AcmTestScheduledTask::register(cert.arn(), &paths.refresh_marker);
+
+    let config_toml = create_test_config(&test_dir, AcmTestConfigOptions::for_cert(&cert));
+    let config_path = test_dir.join("config.toml");
+    std::fs::write(&config_path, config_toml).expect("could not write config");
+
+    let _provider = start_with_web_identity(&config_path, &test_dir, &role_arn, &token).await;
+
+    // Dumps the provider log if the role rejects the token.
+    wait_for_log_line(
+        &test_dir.join(ACM_LOG_FILE),
+        "Certificate refresh successful for",
+        PROVIDER_STARTUP_TIMEOUT,
+    )
+    .await;
+    wait_for_files(
+        &[
+            &paths.certificate,
+            &paths.private_key,
+            &paths.chain,
+            &paths.refresh_marker,
+        ],
+        PROVIDER_STARTUP_TIMEOUT,
+    )
+    .await;
+
+    let cert_pem = std::fs::read_to_string(&paths.certificate).expect("could not read cert");
+    assert!(
+        is_pem_certificate(&cert_pem),
+        "certificate file is not PEM-encoded"
+    );
+    let key_pem = std::fs::read_to_string(&paths.private_key).expect("could not read key");
+    assert!(
+        is_pem_private_key(&key_pem),
+        "private key file is not PEM-encoded"
+    );
+    let chain_pem = std::fs::read_to_string(&paths.chain).expect("could not read chain");
+    assert!(
+        is_pem_certificate(&chain_pem),
+        "chain file is not PEM-encoded"
+    );
+}
+
+/// With an invalid token the export fails, so no other credential source is
+/// reached. A source ahead of web identity in the default chain would export.
+#[tokio::test]
+async fn certificate_export_fails_with_invalid_web_identity_token() {
+    // No token request: this test sends an invalid token.
+    let Some((role_arn, _, _)) = web_identity_from_env() else {
+        return;
+    };
+    let cert = TestCertificate::from_env();
+
+    let (_tmp_dir, test_dir) = create_canon_tempdir();
+    let paths = AcmTestPaths::under(&test_dir);
+
+    let config_toml = create_test_config(&test_dir, AcmTestConfigOptions::for_cert(&cert));
+    let config_path = test_dir.join("config.toml");
+    std::fs::write(&config_path, config_toml).expect("could not write config");
+
+    let mut provider =
+        start_with_web_identity(&config_path, &test_dir, &role_arn, "not-a-token").await;
+
+    let log_path = test_dir.join(ACM_LOG_FILE);
+    wait_for_log_line(
+        &log_path,
+        "Error refreshing certificate",
+        PROVIDER_STARTUP_TIMEOUT,
+    )
+    .await;
+
+    // Every credential failure logs this line, so check STS rejected the token,
+    // not a throttle, an outage or credentials from another source.
+    let log_contents = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let error_line = log_contents
+        .lines()
+        .find(|line| line.contains("Error refreshing certificate"))
+        .expect("log should contain an error line for the invalid token");
+    // STS rejects a token it can't validate as InvalidIdentityToken, or as
+    // ExpiredToken ("expired or is not valid").
+    assert!(
+        error_line.contains("InvalidIdentityToken") || error_line.contains("ExpiredToken"),
+        "expected STS to reject the token in AssumeRoleWithWebIdentity, got: {}",
+        error_line
+    );
+    assert!(
+        !paths.certificate.exists(),
+        "certificate file should not exist when the web identity token is invalid"
+    );
+    assert!(
+        provider.is_running(),
+        "provider should still be running after the failed export"
+    );
+}
