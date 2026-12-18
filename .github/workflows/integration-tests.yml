@@ -67,7 +67,24 @@ jobs:
         role-to-assume: ${{ secrets.ROLE_ARN }}
         role-session-name: aws-workload-credentials-provider-ci-${{ github.run_id }}
         aws-region: us-west-2
-    
+
+    # ECR Public often refuses an anonymous pull from a GitHub-hosted runner,
+    # so the container tests' images are pulled after a login. If the login
+    # fails, the pulls are anonymous. stderr of the token call is dropped: an
+    # access-denied message names the account and the role, which this
+    # workflow keeps in a secret.
+    - name: Log in to ECR Public
+      timeout-minutes: 5
+      continue-on-error: true
+      shell: bash
+      run: |
+        if aws ecr-public get-login-password --region us-east-1 2>/dev/null \
+            | docker login --username AWS --password-stdin public.ecr.aws; then
+          echo "Logged in to ECR Public"
+        else
+          echo "::warning::ECR Public login failed; the test images are pulled anonymously"
+        fi
+
     - name: Build provider binary
       run: cargo build
 

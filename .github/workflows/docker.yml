@@ -5,9 +5,14 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  # A daily run on main keeps the cached copy of the base image current.
+  schedule:
+    - cron: "23 5 * * *"
 
 permissions:
   contents: read
+  # Needed to log in to ECR Public
+  id-token: write
 
 jobs:
   build:
@@ -21,6 +26,9 @@ jobs:
         - arch: arm64
           runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      # Pull requests from forks and from Dependabot get no secrets.
+      HAS_ROLE: ${{ secrets.ROLE_ARN != '' }}
 
     steps:
       - name: Harden Runner
@@ -30,7 +38,146 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v6
-      
+
+      # ECR Public often refuses an anonymous pull from a GitHub-hosted runner,
+      # so the base image is pulled after a login. The session policy limits the
+      # credentials to the two actions the login needs. A run that cannot log in
+      # (a pull request from a fork or from Dependabot, or a failed login) loads
+      # the copy of the base image that a run on main saved in the cache.
+      - name: Configure AWS credentials for ECR Public
+        id: ecr-public-credentials
+        if: env.HAS_ROLE == 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.ROLE_ARN }}
+          role-session-name: aws-wcp-docker-ci-${{ github.run_id }}
+          aws-region: us-east-1
+          inline-session-policy: '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ecr-public:GetAuthorizationToken","sts:GetServiceBearerToken"],"Resource":"*"}]}'
+
+      # stderr of the token call is dropped: an access-denied message names the
+      # account and the role, which this workflow keeps in a secret.
+      - name: Log in to ECR Public
+        id: ecr-public-login
+        env:
+          CREDENTIALS: ${{ steps.ecr-public-credentials.outcome }}
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: bash
+        run: |
+          if [[ "$CREDENTIALS" == success ]] \
+              && aws ecr-public get-login-password --region us-east-1 2>/dev/null \
+                | docker login --username AWS --password-stdin public.ecr.aws; then
+            echo "Logged in to ECR Public"
+            echo "logged-in=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::ECR Public login failed; the base image comes from the cache or an anonymous pull"
+          fi
+
+      # The first FROM image that is neither scratch nor an earlier stage. A
+      # FROM line that takes its image from a build argument or continues on
+      # the next line is not handled.
+      - name: Find the base image
+        id: base-image
+        shell: bash
+        run: |
+          image=$(awk '
+            { sub(/\r$/, "") }
+            toupper($1) == "FROM" {
+              i = 2
+              while (i <= NF && $i ~ /^--/) i++
+              name = tolower($i)
+              if (name != "" && name != "scratch" && !(name in stages)) { print $i; exit }
+              if (toupper($(i + 1)) == "AS") stages[tolower($(i + 2))] = 1
+            }' Dockerfile)
+          if [[ -z "$image" || "$image" == *'$'* || "$image" == *'\'* ]]; then
+            echo "::error::could not read the base image from the Dockerfile"
+            exit 1
+          fi
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "key=base-image-$RUNNER_ARCH-$(printf '%s' "$image" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      # Saved copies have the image digest at the end of their key, so the
+      # key here never matches and restore-keys finds the newest copy.
+      - name: Restore the cached base image
+        if: steps.ecr-public-login.outputs.logged-in != 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/base-image.tar
+          key: ${{ steps.base-image.outputs.key }}-newest
+          restore-keys: ${{ steps.base-image.outputs.key }}-
+
+      # The build then finds the image in the local store. With the containerd
+      # image store it asks the registry for the tag first, and uses the local
+      # image when the registry has the same one or refuses the lookup. After
+      # a load the pull is tried once, for an image newer than the copy.
+      - name: Load or pull the base image
+        id: base-image-pull
+        env:
+          IMAGE: ${{ steps.base-image.outputs.image }}
+          LOGGED_IN: ${{ steps.ecr-public-login.outputs.logged-in }}
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          tar="$RUNNER_TEMP/base-image.tar"
+          attempts=5
+          loaded=false
+          if [[ "$LOGGED_IN" != true && -f "$tar" ]] && docker load --quiet --input "$tar" \
+              && docker image inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "Loaded $IMAGE from the cache"
+            attempts=1
+            loaded=true
+          fi
+          for ((attempt = 1; attempt <= attempts; attempt++)); do
+            if timeout 180 docker pull --quiet "$IMAGE"; then
+              digest=$(docker image inspect --format '{{join .RepoDigests " "}}' "$IMAGE" | awk '{ sub(/.*sha256:/, "", $1); print substr($1, 1, 16) }')
+              echo "digest=$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            [[ $attempt -lt $attempts ]] && sleep $((attempt * 15))
+          done
+          if [[ $loaded == true ]]; then
+            echo "::warning::could not pull $IMAGE; the cached copy is loaded"
+          else
+            echo "::error::could not pull $IMAGE"
+            exit 1
+          fi
+
+      # A run on main that pulled the image saves it, unless the cache has a
+      # copy of that digest.
+      - name: Look for the pulled image in the cache
+        id: base-image-cached
+        if: github.ref == 'refs/heads/main' && steps.base-image-pull.outputs.digest != ''
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/base-image.tar
+          key: ${{ steps.base-image.outputs.key }}-${{ steps.base-image-pull.outputs.digest }}
+          lookup-only: true
+
+      - name: Save the base image
+        id: base-image-save
+        if: steps.base-image-cached.outcome == 'success' && steps.base-image-cached.outputs.cache-hit != 'true'
+        env:
+          IMAGE: ${{ steps.base-image.outputs.image }}
+        timeout-minutes: 5
+        continue-on-error: true
+        shell: bash
+        run: docker save --output "$RUNNER_TEMP/base-image.tar" "$IMAGE"
+
+      - name: Cache the base image
+        if: steps.base-image-save.outcome == 'success'
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/base-image.tar
+          key: ${{ steps.base-image.outputs.key }}-${{ steps.base-image-pull.outputs.digest }}
+
       - name: Build the Docker image
         uses: docker/build-push-action@v7
         with:
@@ -38,7 +185,7 @@ jobs:
           platforms: ${{ matrix.os }}/${{ matrix.arch }}
           load: true
           tags: test-build:latest-${{ matrix.arch }}
-      
+
       - name: List images
         run: |
           docker image ls -a

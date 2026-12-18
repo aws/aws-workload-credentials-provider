@@ -320,7 +320,7 @@ You can run the Workload Credentials Provider as a sidecar container alongside y
 
    ```dockerfile
    # Use the latest Debian image as the base
-   FROM debian:latest
+   FROM public.ecr.aws/docker/library/debian:latest
    
    # Set the working directory inside the container
    WORKDIR /app 
@@ -461,7 +461,7 @@ Passing examples:
 **Certificate Management Sidecar step 2 — `Dockerfile.provider`:**
 
 ```dockerfile
-FROM debian:latest
+FROM public.ecr.aws/docker/library/debian:latest
 
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 
