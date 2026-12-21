@@ -42,7 +42,7 @@ rustix = { version = "=1.1.4", features = ["fs"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
-aws-smithy-mocks = "0.1"
+aws-smithy-mocks = "0.2"
 aws-smithy-runtime = { version = "1", features = ["test-util"] }
 aws-sdk-acm = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "test-util"] }
 http = "0.2"
