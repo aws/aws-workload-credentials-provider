@@ -30,7 +30,7 @@ use secret_store::{MemoryStore, SecretStore, SecretStoreError};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::{error::Error, fmt::Display, num::NonZeroUsize, time::Duration};
 use tokio::sync::RwLock;
-use utils::{error_chain, retarget_arn, CachingLibraryInterceptor};
+use utils::{error_chain, is_id_of, retarget_arn, CachingLibraryInterceptor};
 
 /// AWS Secrets Manager Caching client
 #[derive(Debug)]
@@ -320,6 +320,10 @@ impl SecretsManagerCachingClient {
     /// a single write lock. Per-secret errors are logged as warnings but do
     /// not stop the operation.
     ///
+    /// A secret from `secret_id_list` is cached under the ID it was listed with,
+    /// so a later `get_secret_value` with the same ID is served from the cache. A
+    /// secret found through `filters` is cached under its name.
+    ///
     /// # Arguments
     ///
     /// * `secret_id_list` - Secret ARNs or names to retrieve. Mutually exclusive with `filters`.
@@ -342,7 +346,7 @@ impl SecretsManagerCachingClient {
         let response = match self
             .asm_client
             .batch_get_secret_value()
-            .set_secret_id_list(secret_id_list)
+            .set_secret_id_list(secret_id_list.clone())
             .set_filters(filters)
             .set_max_results(max_results)
             .set_next_token(next_token)
@@ -357,26 +361,37 @@ impl SecretsManagerCachingClient {
         };
 
         // Convert SecretValueEntry → GetSecretValueOutputDef
+        let listed_ids = secret_id_list.unwrap_or_default();
         let mut to_cache: Vec<(String, GetSecretValueOutputDef)> = Vec::new();
         for entry in response.secret_values() {
             if let Some(name) = entry.name() {
-                to_cache.push((
-                    name.to_owned(),
-                    GetSecretValueOutputDef {
-                        arn: entry.arn().map(String::from),
-                        name: Some(name.to_owned()),
-                        version_id: entry.version_id().map(String::from),
-                        secret_string: entry.secret_string().map(String::from),
-                        secret_binary: entry
-                            .secret_binary()
-                            .map(|b| BlobDef::new(b.clone().into_inner())),
-                        version_stages: Some(entry.version_stages().to_vec()),
-                        created_date: entry
-                            .created_date()
-                            .copied()
-                            .and_then(|dt| std::time::SystemTime::try_from(dt).ok()),
-                    },
-                ));
+                let secret = GetSecretValueOutputDef {
+                    arn: entry.arn().map(String::from),
+                    name: Some(name.to_owned()),
+                    version_id: entry.version_id().map(String::from),
+                    secret_string: entry.secret_string().map(String::from),
+                    secret_binary: entry
+                        .secret_binary()
+                        .map(|b| BlobDef::new(b.clone().into_inner())),
+                    version_stages: Some(entry.version_stages().to_vec()),
+                    created_date: entry
+                        .created_date()
+                        .copied()
+                        .and_then(|dt| std::time::SystemTime::try_from(dt).ok()),
+                };
+
+                // The cache is keyed by the caller's identifier, which can be an ARN.
+                let mut cache_ids: Vec<&str> = listed_ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| is_id_of(id, name, entry.arn()))
+                    .collect();
+                if cache_ids.is_empty() {
+                    cache_ids.push(name);
+                }
+                for id in cache_ids {
+                    to_cache.push((id.to_owned(), secret.clone()));
+                }
             }
         }
 
@@ -394,8 +409,8 @@ impl SecretsManagerCachingClient {
 
         // Write all secrets under a single lock acquisition
         let mut store = self.store.write().await;
-        for (name, secret) in to_cache {
-            store.write_secret_value(name, None, None, secret)?;
+        for (id, secret) in to_cache {
+            store.write_secret_value(id, None, None, secret)?;
         }
         drop(store);
 
@@ -1236,6 +1251,49 @@ mod tests {
         assert_eq!(cached.unwrap().secret_string, Some("hunter2".to_string()));
     }
 
+    // A secret listed by ARN has to be a cache hit for a request by that ARN, not
+    // only for one by name.
+    #[tokio::test]
+    async fn test_batch_get_secret_value_caches_under_listed_id() {
+        let arn = asm_mock::FAKE_ARN.replace("{{name}}", "BatchArn");
+        let partial_arn = arn.rsplit_once('-').unwrap().0;
+
+        for listed_id in [arn.as_str(), partial_arn, "BatchArn"] {
+            let client = fake_client(None, false, None, None);
+            client
+                .batch_get_secret_value(Some(vec![listed_id.to_string()]), None, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(client.cache_contains(listed_id).await, "{listed_id}");
+            // One entry per listed ID, so a prefetch fills no more of the cache
+            // than it counts.
+            assert_eq!(
+                client.cache_contains("BatchArn").await,
+                listed_id == "BatchArn"
+            );
+        }
+    }
+
+    // A secret found through a filter has no listed ID, so it's cached by name.
+    #[tokio::test]
+    async fn test_batch_get_secret_value_caches_filter_results_by_name() {
+        let client = fake_client(None, false, None, None);
+        let filter = Filter::builder()
+            .key(aws_sdk_secretsmanager::types::FilterNameStringType::TagKey)
+            .values("Environment")
+            .build();
+
+        client
+            .batch_get_secret_value(None, Some(vec![filter]), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(client.cache_contains("TaggedSecret").await);
+    }
+
     #[tokio::test]
     async fn test_batch_get_secret_value_partial_failure() {
         let client = fake_client(None, false, None, None);
@@ -1747,6 +1805,11 @@ mod tests {
                     "TaggedSecret"
                 } else {
                     secret_ids.first().unwrap_or(&"MyTest")
+                };
+                // An ID can be a full or partial ARN; the response has the secret's name.
+                let name = match name.split_once(":secret:") {
+                    Some((_, id)) => id.strip_suffix("-NhBWsc").unwrap_or(id),
+                    None => name,
                 };
                 let rsp = BATCH_GSV_BODY
                     .replace("{{arn}}", &FAKE_ARN.replace("{{name}}", name))

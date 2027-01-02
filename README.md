@@ -1141,6 +1141,8 @@ To enable pre\-fetching, add a `[capabilities.secrets_manager.prefetch]` section
 + **Explicit secrets** – List specific secret IDs or ARNs using `[[capabilities.secrets_manager.prefetch.secrets]]` entries\.
 + **Tag\-based discovery** – Discover secrets by tag key using `[[capabilities.secrets_manager.prefetch.filter_tags]]` entries\. The provider calls `BatchGetSecretValue` with tag key filters to find and cache all secrets that have the specified tag key, regardless of the tag's value\.
 
+An explicit secret is cached under the `secret_id` that you list, so request it with the same name or ARN\. A secret found by tag is cached under its name\.
+
 You can use both methods together\. Each entry optionally accepts a `role_arn` field for cross\-account pre\-fetching via [role chaining](#role-chaining-cross-account-access)\.
 
 **Required permissions: **
