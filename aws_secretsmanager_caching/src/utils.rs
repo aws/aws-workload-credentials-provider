@@ -49,6 +49,20 @@ pub(crate) fn retarget_arn(secret_id: &str, region: &str) -> String {
     }
 }
 
+/// Whether `id` names the secret with this name and ARN: the name, the ARN, or a
+/// partial ARN, which leaves out the hyphen and 6 random characters that Secrets
+/// Manager adds after the name.
+pub(crate) fn is_id_of(id: &str, name: &str, arn: Option<&str>) -> bool {
+    let Some(arn) = arn else {
+        return id == name;
+    };
+    id == name
+        || id == arn
+        || arn
+            .rsplit_once('-')
+            .is_some_and(|(partial, _)| id == partial)
+}
+
 /// An error's message followed by each cause's, joined with `": "`, for logs.
 /// Unlike `DisplayErrorContext`, it leaves out the error's `Debug` form, which
 /// holds the raw HTTP response, so the response itself never reaches the log. A
@@ -97,6 +111,26 @@ mod tests {
             retarget_arn(partial, "eu-west-1"),
             "arn:aws:secretsmanager:eu-west-1:123456789012:secret:Prod/MyApp/Db"
         );
+    }
+
+    // The name, the full ARN and the partial ARN name the secret. Another secret's ID
+    // doesn't, also when one name starts with the other.
+    #[test]
+    fn test_is_id_of() {
+        let arn = "arn:aws:secretsmanager:us-west-2:123456789012:secret:prod/db-main-AbCdEf";
+        let partial = "arn:aws:secretsmanager:us-west-2:123456789012:secret:prod/db-main";
+        for id in ["prod/db-main", arn, partial] {
+            assert!(is_id_of(id, "prod/db-main", Some(arn)), "{id}");
+        }
+        for id in [
+            "prod/db",
+            "arn:aws:secretsmanager:us-west-2:123456789012:secret:prod/db",
+            "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-main-AbCdEf",
+        ] {
+            assert!(!is_id_of(id, "prod/db-main", Some(arn)), "{id}");
+        }
+        assert!(is_id_of("prod/db-main", "prod/db-main", None));
+        assert!(!is_id_of(arn, "prod/db-main", None));
     }
 
     // A 200 whose body can't be parsed keeps the secret in the error's raw response.
