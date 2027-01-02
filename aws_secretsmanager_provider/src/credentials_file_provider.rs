@@ -52,6 +52,7 @@ impl FileBasedCredentialsProvider {
     pub async fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let cached = Arc::new(ArcSwapOption::new(None));
+        let mut last_modified = Self::file_modified_time(&path);
 
         match Self::load_and_validate(&path).await {
             Ok(creds) => {
@@ -67,12 +68,14 @@ impl FileBasedCredentialsProvider {
                     e,
                     reload_delay().as_secs()
                 );
+                // Retry even if the file isn't modified: fixing its permissions
+                // doesn't change its modification time.
+                last_modified = None;
             }
         }
 
         let reload_cached = cached.clone();
         let handle = tokio::spawn(async move {
-            let mut last_modified = Self::file_modified_time(&path);
             let mut interval = tokio::time::interval(reload_delay());
             interval.tick().await; // skip immediate first tick
             loop {
@@ -277,6 +280,39 @@ mod tests {
                 .unwrap()
                 .access_key_id(),
             "ROTATED_KEY"
+        );
+    }
+
+    // Fixing the permissions of an unreadable file doesn't change its modification
+    // time, and the next retry still has to load it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_retry_loads_file_after_permissions_are_fixed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut tmp = NamedTempFile::new().unwrap();
+        write_valid_credentials(&mut tmp);
+        let set_mode = |mode| {
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set_mode(0o000);
+
+        let provider = FileBasedCredentialsProvider::new(tmp.path()).await;
+        set_mode(0o600);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::pause();
+        tokio::time::advance(reload_delay()).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert_eq!(
+            provider
+                .provide_credentials()
+                .await
+                .unwrap()
+                .access_key_id(),
+            "AKIAIOSFODNN7EXAMPLE"
         );
     }
 
